@@ -1,7 +1,9 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import {
   evaluateLimitation,
@@ -30,7 +32,8 @@ import {
   ADVICE_MAX_TOKENS,
   resolveAdviceMaxTokens,
   buildAnalysisSystemPrompt,
-  buildDigestSystemPrompt
+  buildDigestSystemPrompt,
+  buildDigestMergeSystemPrompt
 } from '../src/engine/response-guidance.mjs';
 import {
   buildGroundedLegalContext
@@ -41,8 +44,10 @@ import {
 } from '../src/engine/lawyer-research.mjs';
 import {
   isSupportedAudioFile,
-  transcribeAudioBuffer
+  transcribeAudioBuffer,
+  transcribeAudioFile
 } from '../src/engine/audio-transcriber.mjs';
+import { digestCorpusInParts } from '../src/engine/document-digest.mjs';
 import {
   runPractitionerIntelligence,
   parseAndStripDynamicIntakeMeta,
@@ -128,7 +133,8 @@ const tactics = JSON.parse(fs.readFileSync(path.join(rootDir, 'packs/consumer/ta
 
 fs.mkdirSync(casesDir, { recursive: true });
 
-function readJsonBody(req, maxBytes = 20 * 1024 * 1024) {
+// No size cap by default (attachments can be any size); small endpoints such as sign-in pass their own cap.
+function readJsonBody(req, maxBytes = Infinity) {
   return new Promise((resolve, reject) => {
     let body = '';
     let received = 0;
@@ -150,6 +156,79 @@ function readJsonBody(req, maxBytes = 20 * 1024 * 1024) {
     });
     req.on('error', reject);
   });
+}
+
+// Chunked upload store. Temporary files are deleted as soon as a file has been read; finished results are kept a
+// few hours so the page can collect them, and abandoned uploads are tidied up after a day.
+const uploadDir = path.join(os.tmpdir(), 'nyaya-uploads');
+fs.mkdirSync(uploadDir, { recursive: true });
+const uploadJobs = new Map();
+
+function pruneUploadJobs() {
+  const now = Date.now();
+  for (const [id, job] of uploadJobs) {
+    const finishedLongAgo = job.finishedAt && now - job.finishedAt > 6 * 60 * 60 * 1000;
+    const abandoned = job.status === 'uploading' && !job.writing && now - job.updatedAt > 24 * 60 * 60 * 1000;
+    if (finishedLongAgo || abandoned) {
+      fs.rm(job.filePath, { force: true }, () => {});
+      uploadJobs.delete(id);
+    }
+  }
+}
+
+function publicUploadJob(job) {
+  return {
+    id: job.id,
+    name: job.label,
+    status: job.status,
+    received: job.received,
+    progress: job.progress || null,
+    error: job.error || null,
+    result: job.status === 'done' ? job.result : null
+  };
+}
+
+/**
+ * Reads any supported attachment in full (no size or length cap). Give either filePath (preferred for large
+ * files) or buffer. Returns the same shape the page has always used, plus `notice` when nothing could be read.
+ */
+async function extractUploadedDocument({ filePath = '', buffer = null, name = 'document', language = null, onProgress = null } = {}) {
+  const ext = path.extname(name).toLowerCase();
+  const readBuffer = () => buffer || fs.readFileSync(filePath);
+  if (ext === '.pdf') {
+    const text = await extractPdfBufferText(readBuffer());
+    return text
+      ? { docs: [{ name: `${name} [Extracted PDF]`, size: text.length, content: text }] }
+      : { docs: [], notice: `No readable text was found in ${name}. It may be a scanned or photographed document, which Nyaya can't read yet; you can attach photos of its pages instead.` };
+  }
+  if (ext === '.docx') {
+    const text = await extractDocxBufferText(readBuffer());
+    return text
+      ? { docs: [{ name: `${name} [Extracted DOCX]`, size: text.length, content: text }] }
+      : { docs: [], notice: `No text was found in ${name}.` };
+  }
+  if (ext === '.zip') {
+    const docs = extractZipBufferTexts(readBuffer(), name);
+    return docs.length ? { docs } : { docs: [], notice: `No readable text files were found inside ${name}. Nyaya reads .txt, .md, .csv, .json and .eml files inside a zip.` };
+  }
+  if (isSupportedAudioFile(name)) {
+    const audioRes = filePath
+      ? await transcribeAudioFile(filePath, name, { language, onProgress })
+      : await transcribeAudioBuffer(buffer, name, { language, onProgress });
+    return {
+      docs: [{
+        name: `${name} [Transcribed Audio · Whisper ${audioRes.model}]`,
+        size: audioRes.formattedContent.length,
+        content: audioRes.formattedContent
+      }],
+      transcript: audioRes.romanText || audioRes.rawText,
+      rawTranscript: audioRes.rawText,
+      detectedLanguage: audioRes.detectedLanguage,
+      durationSec: audioRes.durationSec,
+      model: audioRes.model
+    };
+  }
+  return { docs: [], notice: `Nyaya can't read ${ext || 'this type of'} files yet (${name}).` };
 }
 
 // Per-IP Sliding-Window Rate Limiter (protects public cloud deployments from bot abuse)
@@ -546,20 +625,13 @@ async function scanLocalFolder(folderInput) {
   const images = [];
   const allFileManifest = [];
   const skipped = [];
-  const MAX_TEXT_FILES = 45;
-  const MAX_IMAGES = 12;
-  const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB safety limit per file
 
   async function processSingleFile(fullPath, relPath, fileStat) {
     const ext = path.extname(fullPath).toLowerCase();
     allFileManifest.push(relPath);
-    if (fileStat.size > MAX_FILE_BYTES) {
-      skipped.push(`${relPath} (>15MB)`);
-      return;
-    }
     if (TEXT_EXTENSIONS.has(ext)) {
       try {
-        const content = fs.readFileSync(fullPath, 'utf8').slice(0, 18000);
+        const content = fs.readFileSync(fullPath, 'utf8');
         if (content.trim()) textFiles.push({ name: relPath, size: fileStat.size, content });
       } catch {
         skipped.push(relPath);
@@ -567,7 +639,7 @@ async function scanLocalFolder(folderInput) {
     } else if (ext === '.pdf') {
       try {
         const buf = fs.readFileSync(fullPath);
-        const pdfText = await extractPdfBufferText(buf, 16000);
+        const pdfText = await extractPdfBufferText(buf);
         if (pdfText) {
           textFiles.push({ name: `${relPath} [Extracted PDF]`, size: fileStat.size, content: pdfText });
         } else {
@@ -579,7 +651,7 @@ async function scanLocalFolder(folderInput) {
     } else if (ext === '.docx') {
       try {
         const buf = fs.readFileSync(fullPath);
-        const docxText = await extractDocxBufferText(buf, 16000);
+        const docxText = await extractDocxBufferText(buf);
         if (docxText) {
           textFiles.push({ name: `${relPath} [Extracted DOCX]`, size: fileStat.size, content: docxText });
         }
@@ -596,8 +668,7 @@ async function scanLocalFolder(folderInput) {
       }
     } else if (isSupportedAudioFile(fullPath)) {
       try {
-        const buf = fs.readFileSync(fullPath);
-        const audioRes = await transcribeAudioBuffer(buf, relPath);
+        const audioRes = await transcribeAudioFile(fullPath, relPath);
         if (audioRes?.formattedContent) {
           textFiles.push({
             name: `${relPath} [Transcribed Audio — Whisper ${audioRes.model}]`,
@@ -625,7 +696,6 @@ async function scanLocalFolder(folderInput) {
   }
 
   async function walk(currentDir, depth = 0) {
-    if (depth > 3) return;
     let entries = [];
     try {
       entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -656,8 +726,8 @@ async function scanLocalFolder(folderInput) {
     await walk(rootFolder, 0);
   }
 
-  const rankedTextFiles = rankCaseFilesByPriority(textFiles).slice(0, MAX_TEXT_FILES);
-  const rankedImages = rankCaseImagesByPriority(images).slice(0, MAX_IMAGES);
+  const rankedTextFiles = rankCaseFilesByPriority(textFiles);
+  const rankedImages = rankCaseImagesByPriority(images);
 
   const manifestHeader = `=== COMPLETE FOLDER FILE-TREE MANIFEST (${allFileManifest.length} files in ${path.basename(rootFolder)}) ===\n` +
     allFileManifest.map(f => `- ${f}`).join('\n');
@@ -678,6 +748,7 @@ async function scanLocalFolder(folderInput) {
     textFilesCount: rankedTextFiles.length,
     imagesCount: rankedImages.length,
     skippedCount: skipped.length,
+    skipped,
     fileNames: allFileManifest,
     inferredCaseState,
     inferredReasons,
@@ -1412,55 +1483,95 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Legacy single-request extraction (kept for API clients). The web page uses the chunked /api/uploads flow below.
     if (req.method === 'POST' && url.pathname === '/api/extract-file') {
-      const rateCheck = checkIpRateLimit(req, 40);
-      if (!rateCheck.allowed) {
-        sendJson(res, 429, { error: 'Rate limit exceeded for file extraction. Please wait a moment.' });
-        return;
-      }
       const body = await readJsonBody(req);
       const name = String(body.name || 'document');
-      const ext = path.extname(name).toLowerCase();
-      const buf = Buffer.from(body.base64 || '', 'base64');
-      if (ext === '.pdf') {
-        const text = await extractPdfBufferText(buf, 16000);
-        sendJson(res, 200, { docs: text ? [{ name: `${name} [Extracted PDF]`, size: buf.length, content: text }] : [] });
-        return;
+      try {
+        sendJson(res, 200, await extractUploadedDocument({ buffer: Buffer.from(body.base64 || '', 'base64'), name, language: body.language || null }));
+      } catch (err) {
+        sendJson(res, 500, { error: err.message || 'Could not read the file' });
       }
-      if (ext === '.docx') {
-        const text = await extractDocxBufferText(buf, 16000);
-        sendJson(res, 200, { docs: text ? [{ name: `${name} [Extracted DOCX]`, size: buf.length, content: text }] : [] });
-        return;
-      }
-      if (ext === '.zip') {
-        const docs = extractZipBufferTexts(buf, name);
-        sendJson(res, 200, { docs });
-        return;
-      }
-      if (isSupportedAudioFile(name)) {
-        try {
-          const audioRes = await transcribeAudioBuffer(buf, name, { language: body.language || null });
-          sendJson(res, 200, {
-            docs: [{
-              name: `${name} [Transcribed Audio · Whisper ${audioRes.model}]`,
-              size: buf.length,
-              content: audioRes.formattedContent
-            }],
-            transcript: audioRes.romanText || audioRes.rawText,
-            rawTranscript: audioRes.rawText,
-            detectedLanguage: audioRes.detectedLanguage,
-            durationSec: audioRes.durationSec,
-            model: audioRes.model
-          });
-        } catch (audioErr) {
-          sendJson(res, 500, { error: audioErr.message || 'Audio transcription failed' });
-        }
-        return;
-      }
-      sendJson(res, 200, { docs: [] });
       return;
     }
 
+    // Chunked uploads: any size, sent in pieces, then read in the background while the page checks progress.
+    // This avoids both one-request size caps and the public link's ~100-second wait limit for long recordings.
+    if (req.method === 'POST' && url.pathname === '/api/uploads') {
+      pruneUploadJobs();
+      const body = await readJsonBody(req, 64 * 1024);
+      const id = crypto.randomUUID();
+      const name = path.basename(String(body.name || 'document')).slice(0, 300) || 'document';
+      const filePath = path.join(uploadDir, `${id}${path.extname(name).toLowerCase()}`);
+      fs.writeFileSync(filePath, '');
+      uploadJobs.set(id, { id, name, label: String(body.name || name), filePath, received: 0, status: 'uploading', updatedAt: Date.now() });
+      sendJson(res, 201, { id });
+      return;
+    }
+
+    const uploadMatch = url.pathname.match(/^\/api\/uploads\/([0-9a-f-]{36})(\/complete)?$/);
+    if (uploadMatch) {
+      const job = uploadJobs.get(uploadMatch[1]);
+      if (!job) {
+        sendJson(res, 404, { error: 'This upload was not found. If the server restarted, please attach the file again.' });
+        return;
+      }
+      if (req.method === 'PUT' && !uploadMatch[2]) {
+        const offset = Number(url.searchParams.get('offset') || 0);
+        if (job.status !== 'uploading' || job.writing || offset !== job.received) {
+          req.resume();
+          sendJson(res, 409, { error: 'Upload piece out of order', received: job.received });
+          return;
+        }
+        job.writing = true;
+        try {
+          await pipeline(req, fs.createWriteStream(job.filePath, { flags: 'a' }));
+          job.received = fs.statSync(job.filePath).size;
+          job.updatedAt = Date.now();
+          sendJson(res, 200, { received: job.received });
+        } catch (err) {
+          // Drop the partial piece so the client can resend it from the same offset.
+          fs.truncateSync(job.filePath, job.received);
+          sendJson(res, 500, { error: `Upload piece failed: ${err.message}`, received: job.received });
+        } finally {
+          job.writing = false;
+        }
+        return;
+      }
+      if (req.method === 'POST' && uploadMatch[2]) {
+        const body = await readJsonBody(req, 64 * 1024);
+        if (job.status !== 'uploading') {
+          sendJson(res, 200, publicUploadJob(job));
+          return;
+        }
+        job.status = 'processing';
+        job.updatedAt = Date.now();
+        (async () => {
+          try {
+            job.result = await extractUploadedDocument({
+              filePath: job.filePath,
+              name: job.label,
+              language: body.language || null,
+              onProgress: (p) => { job.progress = p; job.updatedAt = Date.now(); }
+            });
+            job.status = 'done';
+          } catch (err) {
+            job.status = 'error';
+            job.error = err.message || 'Could not read the file';
+          } finally {
+            job.finishedAt = Date.now();
+            job.updatedAt = Date.now();
+            fs.rm(job.filePath, { force: true }, () => {});
+          }
+        })();
+        sendJson(res, 202, publicUploadJob(job));
+        return;
+      }
+      if (req.method === 'GET' && !uploadMatch[2]) {
+        sendJson(res, 200, publicUploadJob(job));
+        return;
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/api/analyze-stream') {
       const rateCheck = checkIpRateLimit(req, 20);
       if (!rateCheck.allowed) {
@@ -1751,15 +1862,25 @@ const server = http.createServer(async (req, res) => {
           });
 
           let clerkStreamed = '';
-          const clerkRes = await callCopilotModel({
-            userId,
-            model: clerkModel,
-            operation: 'timeline-extract',
-            caseId: sessionId || 'clerk-digest',
-            systemPrompt: buildDigestSystemPrompt(),
-            userPrompt: effectiveRawInput.slice(0, 95000),
+          const textClerkModel = resolveJuniorClerkModel();
+          const digestRun = await digestCorpusInParts({
+            text: effectiveRawInput,
             images: rankedImages,
-            maxTokens: ADVICE_MAX_TOKENS,
+            question: userQuestionOnly,
+            callModel: async ({ kind, userPrompt, images: partImages, onChunk }) => {
+              const res = await callCopilotModel({
+                userId,
+                model: partImages.length ? 'claude-sonnet-4.6' : textClerkModel,
+                operation: 'timeline-extract',
+                caseId: sessionId || 'clerk-digest',
+                systemPrompt: kind === 'merge' ? buildDigestMergeSystemPrompt() : buildDigestSystemPrompt(),
+                userPrompt,
+                images: partImages,
+                maxTokens: ADVICE_MAX_TOKENS,
+                onChunk
+              });
+              return { content: res.content, incomplete: Boolean(res.completion?.incomplete) };
+            },
             onChunk: (deltaChunk) => {
               clerkStreamed += deltaChunk;
               sendEvent('step', {
@@ -1768,19 +1889,30 @@ const server = http.createServer(async (req, res) => {
                 detail: 'Summarizing the documents. Names, dates and extracted text should be checked against the originals.',
                 liveText: clerkStreamed
               });
+            },
+            onProgress: ({ done, total, stage, round }) => {
+              sendEvent('step', {
+                stepId: 'clerk',
+                status: 'running',
+                detail: stage === 'merge'
+                  ? `Combining the part summaries${round > 1 ? ` (round ${round})` : ''}: ${done} of ${total} done...`
+                  : `The record is long, so it is being read in parts: ${done} of ${total} done...`
+              });
             }
           });
 
-          if (clerkRes.completion.incomplete) {
-            throw new Error('The document summary was cut short. It has not been saved as a complete record. Try fewer documents or a smaller selection before continuing.');
+          if (digestRun.shortParts.length) {
+            throw new Error(`The document summary was cut short for ${digestRun.shortParts.join(', ')} even after reading it in smaller pieces, so it has not been saved as a complete record. Please try again, or attach that file on its own.`);
           }
           activeFolderDigest = activeFolderDigest
-            ? `${activeFolderDigest}\n\n--- NEWLY ATTACHED RECORD SUMMARY ---\n${clerkRes.content}`
-            : clerkRes.content;
+            ? `${activeFolderDigest}\n\n--- NEWLY ATTACHED RECORD SUMMARY ---\n${digestRun.digest}`
+            : digestRun.digest;
           sendEvent('step', {
             stepId: 'clerk',
             status: 'done',
-            detail: 'Document summary prepared. Check it against the originals before relying on it.',
+            detail: digestRun.partCount > 1 || digestRun.imageBatchCount > 1
+              ? `Read the whole record in ${digestRun.partCount} part(s)${digestRun.imageBatchCount ? ` and ${digestRun.imageBatchCount} batch(es) of pictures` : ''}. Check the summary against the originals before relying on it.`
+              : 'Document summary prepared. Check it against the originals before relying on it.',
             liveText: activeFolderDigest
           });
         } else {

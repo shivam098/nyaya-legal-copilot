@@ -1,12 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import AdmZip from 'adm-zip';
 import {
   inferCaseStateFromFolder,
   retrieveRelevantFolderChunks,
   classifyTurnIntent,
   verifyDraftAgainstRecord,
-  rankCaseImagesByPriority
+  rankCaseImagesByPriority,
+  extractZipBufferTexts
 } from './folder-case-extractor.mjs';
+
+test('long files are searchable all the way through, and zip text is not cut', () => {
+  const filler = 'The parties exchanged routine correspondence about the flat. '.repeat(1500);
+  const corpus = `ATTACHED FOLDER / TEXT DOCUMENTS:\n=== agreement.pdf [Extracted PDF] ===\n${filler}\nClause 41: the builder must pay penal interest of 18 percent from 01.04.2026.\n${filler}`;
+  const { selectedText } = retrieveRelevantFolderChunks(corpus, 'What penal interest does Clause 41 give?', 12000);
+  assert.match(selectedText, /Clause 41: the builder must pay penal interest of 18 percent/);
+
+  const zip = new AdmZip();
+  const chat = `${'x'.repeat(50000)}\nLAST LINE OF THE CHAT`;
+  zip.addFile('WhatsApp Chat.txt', Buffer.from(chat, 'utf8'));
+  const [doc] = extractZipBufferTexts(zip.toBuffer(), 'chat.zip');
+  assert.equal(doc.content, chat);
+});
 
 test('inferCaseStateFromFolder detects OP1 ex-parte, OP2 WV, Complainant Evidence closed, and 03-11-2026 hearing', () => {
   const sampleCorpus = `

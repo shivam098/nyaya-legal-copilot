@@ -12,10 +12,12 @@ function parseDdMmYyyyToIso(d, m, y) {
   return `${y}-${mm}-${dd}`;
 }
 
+const RETRIEVAL_WINDOW_CHARS = 6000;
+
 /**
  * Extracts text from a PDF buffer using pdf-parse@1.1.1
  */
-export async function extractPdfBufferText(buffer, maxChars = 16000) {
+export async function extractPdfBufferText(buffer, maxChars = Infinity) {
   try {
     const res = await pdfParse(buffer);
     return String(res?.text || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, maxChars);
@@ -27,7 +29,7 @@ export async function extractPdfBufferText(buffer, maxChars = 16000) {
 /**
  * Extracts text from a DOCX buffer using mammoth
  */
-export async function extractDocxBufferText(buffer, maxChars = 16000) {
+export async function extractDocxBufferText(buffer, maxChars = Infinity) {
   try {
     const res = await mammoth.extractRawText({ buffer });
     return String(res?.value || '').replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, maxChars);
@@ -47,7 +49,7 @@ export function extractZipBufferTexts(buffer, zipName = 'archive.zip') {
     for (const entry of entries) {
       if (entry.isDirectory || entry.entryName.startsWith('__MACOSX') || entry.entryName.startsWith('.')) continue;
       if (/\.(txt|md|csv|json|eml)$/i.test(entry.entryName)) {
-        const content = entry.getData().toString('utf8').slice(0, 20000);
+        const content = entry.getData().toString('utf8');
         if (content.trim()) {
           extracted.push({
             name: `${zipName}/${entry.entryName}`,
@@ -256,29 +258,28 @@ export function retrieveRelevantFolderChunks(folderCorpus = '', query = '', maxT
     const body = headerEnd !== -1 ? block.slice(headerEnd + 1).trim() : '';
     if (!body) continue;
 
-    // If a file is > 4500 chars, split by `## ` headings so we can retrieve specific sections
-    if (body.length > 4500 && body.includes('\n## ')) {
-      const subParts = body.split(/(?=\n## )/);
-      subParts.forEach((sp, idx) => {
-        const cleanSub = sp.trim();
-        if (cleanSub) {
-          const firstLine = cleanSub.split('\n')[0].replace(/^#+\s*/, '').slice(0, 60);
-          chunks.push({
-            id: `${fileName}#s${idx + 1}`,
-            source: `${fileName} (§ ${firstLine})`,
-            fileName,
-            text: `=== FILE EXCERPT: ${fileName} (${firstLine}) ===\n${cleanSub.slice(0, 5500)}`
-          });
-        }
+    // Long files are indexed in consecutive windows so every part of them can be found, not just the opening pages.
+    // Files with "## " headings are first split into those sections.
+    const sections = body.length > 4500 && body.includes('\n## ')
+      ? body.split(/(?=\n## )/).map(sp => sp.trim()).filter(Boolean)
+      : [body];
+    sections.forEach((section, sIdx) => {
+      const sectionTitle = sections.length > 1 ? section.split('\n')[0].replace(/^#+\s*/, '').slice(0, 60) : '';
+      const windows = [];
+      for (let start = 0; start < section.length; start += RETRIEVAL_WINDOW_CHARS) {
+        windows.push(section.slice(start, start + RETRIEVAL_WINDOW_CHARS));
+      }
+      windows.forEach((win, wIdx) => {
+        const partLabel = windows.length > 1 ? `part ${wIdx + 1} of ${windows.length}` : '';
+        const where = [sectionTitle && `§ ${sectionTitle}`, partLabel].filter(Boolean).join(', ');
+        chunks.push({
+          id: `${fileName}${sections.length > 1 ? `#s${sIdx + 1}` : ''}${windows.length > 1 ? `#w${wIdx + 1}` : ''}`,
+          source: where ? `${fileName} (${where})` : fileName,
+          fileName,
+          text: `=== ${where ? 'FILE EXCERPT' : 'FILE'}: ${fileName}${where ? ` (${where})` : ''} ===\n${win}`
+        });
       });
-    } else {
-      chunks.push({
-        id: fileName,
-        source: fileName,
-        fileName,
-        text: `=== FILE: ${fileName} ===\n${body.slice(0, 6000)}`
-      });
-    }
+    });
   }
 
   // Tokenize query for BM25-style keyword + legal identifier scoring

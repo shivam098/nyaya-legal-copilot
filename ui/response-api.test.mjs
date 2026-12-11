@@ -412,6 +412,47 @@ test('profile signup/login, Gmail quick login, Rs 500 monthly trial cap, user is
   assert.match(audioExtractRes.docs[0].name, /Transcribed Audio · Whisper large-v3-turbo/);
 });
 
+test('files of any size upload in pieces and are read in the background; unreadable files say why', async () => {
+  const upload = async (name, buffer, pieceSize) => {
+    const { id } = await (await fetch(`${baseUrl}/api/uploads`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, size: buffer.length })
+    })).json();
+    for (let offset = 0; offset < buffer.length; offset += pieceSize) {
+      const res = await fetch(`${baseUrl}/api/uploads/${id}?offset=${offset}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: buffer.subarray(offset, offset + pieceSize)
+      });
+      assert.equal(res.status, 200);
+    }
+    return id;
+  };
+  const finish = async (id) => {
+    assert.equal((await fetch(`${baseUrl}/api/uploads/${id}/complete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 202);
+    for (let i = 0; i < 100; i++) {
+      const job = await (await fetch(`${baseUrl}/api/uploads/${id}`)).json();
+      if (job.status !== 'processing') return job;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    throw new Error('upload never finished');
+  };
+
+  // Larger than the old 15 MB cap, sent in 4 MB pieces; the server reassembles it in order.
+  const audio = Buffer.concat([Buffer.from('HINDI_TEST'), Buffer.alloc(17 * 1024 * 1024, 0x41)]);
+  const audioId = await upload('long-call.m4a', audio, 4 * 1024 * 1024);
+  const outOfOrder = await fetch(`${baseUrl}/api/uploads/${audioId}?offset=5`, { method: 'PUT', body: Buffer.from('x') });
+  assert.equal(outOfOrder.status, 409);
+  assert.equal((await outOfOrder.json()).received, audio.length);
+  const audioJob = await finish(audioId);
+  assert.equal(audioJob.status, 'done', JSON.stringify(audioJob));
+  assert.match(audioJob.result.transcript, /mujhe/i);
+
+  const scanned = await finish(await upload('Ekrarnama_Single_Page.pdf', Buffer.from('%PDF-1.4\n%%EOF'), 1024));
+  assert.equal(scanned.status, 'done');
+  assert.deepEqual(scanned.result.docs, []);
+  assert.match(scanned.result.notice, /No readable text was found in Ekrarnama_Single_Page\.pdf/);
+
+  assert.equal((await fetch(`${baseUrl}/api/uploads/00000000-0000-0000-0000-000000000000`)).status, 404);
+});
+
 test('interaction log, share links and expert suggestions work end-to-end with the right access', async () => {
   const json = async (res) => ({ status: res.status, body: await res.json() });
   const bearer = token => ({ Authorization: ['Bearer', token].join(' ') });

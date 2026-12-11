@@ -132,3 +132,13 @@ Keep this concise Markdown structure, using "not supplied" where necessary:
 5. Allegations, admissions and relief requested, distinguished from established findings.
 Use plain descriptions before necessary legal shorthand while preserving exact dates, amounts, quotations, source filenames and exhibit identifiers. A user allegation is not a verified fact. Do not guess missing text or calculate legal dates or fees. This is a digest of the supplied record, not independent legal verification. Finish all sections concisely.`;
 }
+
+export function buildDigestMergeSystemPrompt() {
+  return `You are Nyaya's case-document extraction assistant. You are given summaries of different parts of ONE case record (documents and pictures), each made separately. Merge them into a single summary with this structure:
+1. Case number, forum and parties (explain who each party is).
+2. Dated chronology (Date | What happened | Next date), in date order, combining all parts.
+3. Filing and exhibit status (formal replies, evidence, document labels and pending applications).
+4. Transcription of relevant screenshot, receipt and order text.
+5. Allegations, admissions and relief requested, distinguished from established findings.
+Keep every distinct dated event, amount, party, quotation, source filename and exhibit identifier; remove only exact repetition. Where parts disagree, keep both versions and say which source says what. Note any part marked as cut short. Do not add facts, advice or calculated dates. Finish all sections concisely.`;
+}

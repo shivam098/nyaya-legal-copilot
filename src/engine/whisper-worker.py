@@ -57,6 +57,8 @@ def main():
             )
             seg_list = []
             text_parts = []
+            total_sec = round(getattr(info, "duration", 0.0) or 0.0, 2)
+            last_report = 0.0
             for s in segments:
                 clean = s.text.strip()
                 if clean:
@@ -66,6 +68,12 @@ def main():
                         "end": round(s.end, 2),
                         "text": clean
                     })
+                # Progress for long recordings, at most every 3 seconds.
+                now = time.time()
+                if now - last_report >= 3:
+                    last_report = now
+                    sys.stdout.write(json.dumps({"id": req_id, "progress": True, "doneSec": round(s.end, 2), "totalSec": total_sec}) + "\n")
+                    sys.stdout.flush()
 
             full_text = " ".join(text_parts).strip()
             resp = {
